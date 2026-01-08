@@ -1,0 +1,696 @@
+desc:rm_saturator (2x OS + Auto Level v3 + UI)
+
+/*
+  v3 + UI changes:
+  - Selectable HP/LP slopes: 6 .. 96 dB/oct (cascade of 1-pole sections)
+  - Output fader range extended to -50 dB
+  - Auto level: RMS match (smoothed)
+  - Custom @gfx interface with knobs + style buttons
+
+  Install:
+    Save as: rm_saturator.jsfx
+    Put into: REAPER resource path / Effects
+    FX Browser: Re-scan
+
+  Notes:
+  - Oversampling is always 2x (indicator only).
+  - Slopes are implemented by cascading identical 1st-order sections.
+*/
+
+slider1:drive_db=18<0,60,0.1>Drive (dB)
+slider2:punish=0<0,1,1{Off,On}>Punish (+20 dB)
+slider3:style=0<0,4,1{Tape,Tube,Diode,Trans,Rect}>Style
+slider4:bias=0<-0.50,0.50,0.001>Bias
+slider5:tone_db=0<-12,12,0.1>Tone (dB)
+
+slider6:locut=20<20,300,1>LoCut (Hz)
+slider7:hp_slope=0<0,15,1{6,12,18,24,30,36,42,48,54,60,66,72,78,84,90,96}>HP Slope (dB/oct)
+
+slider8:hicut=20000<4000,20000,10>HiCut (Hz)
+slider9:lp_slope=0<0,15,1{6,12,18,24,30,36,42,48,54,60,66,72,78,84,90,96}>LP Slope (dB/oct)
+
+slider10:auto=1<0,1,1{Off,On}>Auto level
+slider11:out_db=0<-50,24,0.1>Output (dB)
+slider12:mix=100<0,100,0.1>Mix (%)
+
+@init
+pi = 3.141592653589793;
+
+maxst = 16; // 6..96 dB/oct => 1..16 stages
+
+// --- oversampling input history
+os_prevL = 0;
+os_prevR = 0;
+
+// decimation lowpass state (at 2x rate)
+dec_yL = 0;
+dec_yR = 0;
+
+// --- auto-level RMS followers
+auto_in_p = 0.000000001;
+auto_out_p = 0.000000001;
+auto_gain = 1.0;
+
+// coeffs (set in @slider)
+hp_a = 0; lp_a = 0; dec_a = 0;
+hp_a_ref = 0; lp_a_ref = 0;
+
+ls_b0=1; ls_b1=0; ls_b2=0; ls_a1=0; ls_a2=0;
+hs_b0=1; hs_b1=0; hs_b2=0; hs_a1=0; hs_a2=0;
+
+auto_a = 0; // power smoother
+gain_a = 0; // gain smoother
+
+// ---- memory layout for cascaded 1-poles (2 channels * 16 stages) ----
+hp_y_base   = 0;        // hp y state @2x
+hp_x_base   = 64;       // hp x_prev @2x
+lp_y_base   = 128;      // lp y state @2x
+
+ref_hp_y_base = 256;    // hp y state @1x (for RMS reference)
+ref_hp_x_base = 320;    // hp x_prev @1x
+ref_lp_y_base = 384;    // lp y state @1x
+
+// --- UI state ---
+ui_w = 980; ui_h = 560;
+
+gfx_w = ui_w;
+gfx_h = ui_h;
+gfx_setfont(1, "Arial", 16);
+gfx_setfont(2, "Arial", 12);
+gfx_setfont(3, "Arial", 11);
+
+ui_last_cap = 0;
+ui_active = 0;          // 0 none, else control id
+ui_drag_y = 0;
+ui_drag_val = 0;
+
+// ---- RBJ shelves (S=1), pivot fixed at 1000 Hz, designed at 2x sample rate ----
+function rbj_lowshelf_os(gdb) local(A,w0,cosw,sinw,alpha,beta,a0,a1,a2,b0,b1,b2,sr2)(
+  sr2 = srate*2;
+  A = exp(log(10)*gdb/40); // 10^(dB/40)
+  w0 = 2*pi*1000/sr2;
+  w0 > pi ? w0 = pi;
+  cosw = cos(w0); sinw = sin(w0);
+  alpha = (sinw/2)*sqrt(2);
+  beta  = 2*sqrt(A)*alpha;
+
+  b0 =    A*((A+1)-(A-1)*cosw + beta);
+  b1 =  2*A*((A-1)-(A+1)*cosw);
+  b2 =    A*((A+1)-(A-1)*cosw - beta);
+  a0 =       (A+1)+(A-1)*cosw + beta;
+  a1 = -2*   ((A-1)+(A+1)*cosw);
+  a2 =       (A+1)+(A-1)*cosw - beta;
+
+  b0/=a0; b1/=a0; b2/=a0; a1/=a0; a2/=a0;
+  ls_b0=b0; ls_b1=b1; ls_b2=b2; ls_a1=a1; ls_a2=a2;
+);
+
+function rbj_highshelf_os(gdb) local(A,w0,cosw,sinw,alpha,beta,a0,a1,a2,b0,b1,b2,sr2)(
+  sr2 = srate*2;
+  A = exp(log(10)*gdb/40);
+  w0 = 2*pi*1000/sr2;
+  w0 > pi ? w0 = pi;
+  cosw = cos(w0); sinw = sin(w0);
+  alpha = (sinw/2)*sqrt(2);
+  beta  = 2*sqrt(A)*alpha;
+
+  b0 =    A*((A+1)+(A-1)*cosw + beta);
+  b1 = -2*A*((A-1)+(A+1)*cosw);
+  b2 =    A*((A+1)+(A-1)*cosw - beta);
+  a0 =       (A+1)-(A-1)*cosw + beta;
+  a1 =  2*   ((A-1)-(A+1)*cosw);
+  a2 =       (A+1)-(A-1)*cosw - beta;
+
+  b0/=a0; b1/=a0; b2/=a0; a1/=a0; a2/=a0;
+  hs_b0=b0; hs_b1=b1; hs_b2=b2; hs_a1=a1; hs_a2=a2;
+);
+
+// --- cascaded 1-pole HP @2x ---
+function hp_cascade_os(x, chan) local(i,idx,y_prev,x_prev,y)(
+  i = 0;
+  loop(hp_stages,
+    idx = chan*maxst + i;
+    y_prev = mem[hp_y_base + idx];
+    x_prev = mem[hp_x_base + idx];
+    y = hp_a*(y_prev + x - x_prev);
+    mem[hp_x_base + idx] = x;
+    mem[hp_y_base + idx] = y;
+    x = y;
+    i += 1;
+  );
+  x;
+);
+
+// --- cascaded 1-pole LP @2x ---
+function lp_cascade_os(x, chan) local(i,idx,y_prev,y)(
+  i = 0;
+  loop(lp_stages,
+    idx = chan*maxst + i;
+    y_prev = mem[lp_y_base + idx];
+    y = (1-lp_a)*x + lp_a*y_prev;
+    mem[lp_y_base + idx] = y;
+    x = y;
+    i += 1;
+  );
+  x;
+);
+
+// --- reference cascaded HP/LP @1x (for auto-level input measurement) ---
+function filt_ref(x, chan) local(i,idx,y_prev,x_prev,y)(
+  // HP
+  i = 0;
+  loop(hp_stages,
+    idx = chan*maxst + i;
+    y_prev = mem[ref_hp_y_base + idx];
+    x_prev = mem[ref_hp_x_base + idx];
+    y = hp_a_ref*(y_prev + x - x_prev);
+    mem[ref_hp_x_base + idx] = x;
+    mem[ref_hp_y_base + idx] = y;
+    x = y;
+    i += 1;
+  );
+  // LP
+  i = 0;
+  loop(lp_stages,
+    idx = chan*maxst + i;
+    y_prev = mem[ref_lp_y_base + idx];
+    y = (1-lp_a_ref)*x + lp_a_ref*y_prev;
+    mem[ref_lp_y_base + idx] = y;
+    x = y;
+    i += 1;
+  );
+  x;
+);
+
+// --- one oversampled processing step (single channel sample at 2x rate) ---
+function proc_os(x, chan) local(absx,k,y,t)(
+  // Pre HP/LP (cascaded 1-poles at 2x rate)
+  x = hp_cascade_os(x, chan);
+  x = lp_cascade_os(x, chan);
+
+  // Drive + bias
+  x = x*drive_lin + bias;
+  absx = abs(x);
+
+  // Waveshaper styles
+  style == 0 ? (
+    // Tape-ish: soft sat + density
+    y = x/(1+absx);
+    y += 0.10*y*y*y;
+  );
+  style == 1 ? (
+    // Tube-ish: atan
+    k = 1.5;
+    y = (2/pi)*atan(k*x);
+  );
+  style == 2 ? (
+    // Diode-ish: asym exp
+    x >= 0 ? y = 1-exp(-x) : y = -(1-exp(x*0.6));
+    y *= 0.9;
+  );
+  style == 3 ? (
+    // Trans-ish: cubic soft clip
+    absx < 1 ? y = x - (x*x*x)/3 : y = (x<0?-1:1)*(2/3);
+    y *= 1.2;
+  );
+  style == 4 ? (
+    // Rect-ish: harsher asym
+    x >= 0 ? y = x/(1+absx) : (t=x*1.6; y = t/(1+abs(t)););
+  );
+
+  // Cheap DC trim for bias
+  y -= bias*0.25;
+
+  // Tone (tilt) = low shelf then high shelf (biquads @2x)
+  chan == 0 ? (
+    t = ls_b0*y + ls_z1L;
+    ls_z1L = ls_b1*y - ls_a1*t + ls_z2L;
+    ls_z2L = ls_b2*y - ls_a2*t;
+    y = t;
+
+    t = hs_b0*y + hs_z1L;
+    hs_z1L = hs_b1*y - hs_a1*t + hs_z2L;
+    hs_z2L = hs_b2*y - hs_a2*t;
+    y = t;
+  ) : (
+    t = ls_b0*y + ls_z1R;
+    ls_z1R = ls_b1*y - ls_a1*t + ls_z2R;
+    ls_z2R = ls_b2*y - ls_a2*t;
+    y = t;
+
+    t = hs_b0*y + hs_z1R;
+    hs_z1R = hs_b1*y - hs_a1*t + hs_z2R;
+    hs_z2R = hs_b2*y - hs_a2*t;
+    y = t;
+  );
+
+  y;
+);
+
+@slider
+sr  = srate;
+sr2 = sr*2;
+
+// stages from slope menus
+hp_stages = hp_slope + 1; // 0..15 -> 1..16
+lp_stages = lp_slope + 1;
+
+// Total drive
+drive_total_db = drive_db + punish*20;
+drive_lin = exp(log(10)*drive_total_db/20);
+
+// Output gain
+out_lin   = exp(log(10)*out_db/20);
+
+// Mix
+wet = mix/100;
+dry = 1-wet;
+
+// Clamp filters (Hz)
+loc = max(20, min(locut, sr*0.45));
+hic = max(loc+10, min(hicut, sr*0.49));
+
+// Oversampled chain HP/LP coeffs (use sr2)
+hp_a = exp(-2*pi*loc/sr2);
+lp_a = exp(-2*pi*hic/sr2);
+
+// Reference HP/LP coeffs (use sr)
+hp_a_ref = exp(-2*pi*loc/sr);
+lp_a_ref = exp(-2*pi*hic/sr);
+
+// Tilt shelves at sr2: low +tone, high -tone
+rbj_lowshelf_os(tone_db);
+rbj_highshelf_os(-tone_db);
+
+// Decimation lowpass cutoff: <= base-rate Nyquist margin AND <= user HiCut
+dec_fc = min(sr*0.45, hic);
+dec_a  = exp(-2*pi*dec_fc/sr2);
+
+// Auto-level smoothing
+auto_tc_ms = 250;   // RMS follower
+gain_tc_ms = 60;    // gain smoothing (reduces pumping)
+auto_a = exp(-1/(sr*auto_tc_ms*0.001));
+gain_a = exp(-1/(sr*gain_tc_ms*0.001));
+
+@sample
+inL = spl0; inR = spl1;
+dryL = inL; dryR = inR;
+
+// --- 2x oversampling (linear interp) + decimation lowpass ---
+midL = 0.5*(os_prevL + inL);
+midR = 0.5*(os_prevR + inR);
+
+y1L = proc_os(midL, 0);
+y1R = proc_os(midR, 1);
+y2L = proc_os(inL, 0);
+y2R = proc_os(inR, 1);
+
+os_prevL = inL;
+os_prevR = inR;
+
+// lowpass at 2x and keep every 2nd sample
+dec_yL = (1-dec_a)*y1L + dec_a*dec_yL;
+dec_yL = (1-dec_a)*y2L + dec_a*dec_yL;
+
+dec_yR = (1-dec_a)*y1R + dec_a*dec_yR;
+dec_yR = (1-dec_a)*y2R + dec_a*dec_yR;
+
+wetL = dec_yL;
+wetR = dec_yR;
+
+// --- Auto level (RMS match) ---
+auto ? (
+  refL = filt_ref(inL, 0);
+  refR = filt_ref(inR, 1);
+
+  pin  = 0.5*(refL*refL + refR*refR);
+  pout = 0.5*(wetL*wetL + wetR*wetR);
+
+  auto_in_p  = auto_a*auto_in_p  + (1-auto_a)*pin;
+  auto_out_p = auto_a*auto_out_p + (1-auto_a)*pout;
+
+  tgt = sqrt((auto_in_p + 0.000000000001) / (auto_out_p + 0.000000000001));
+  tgt < 0.25 ? tgt = 0.25;
+  tgt > 4.0  ? tgt = 4.0;
+
+  auto_gain = gain_a*auto_gain + (1-gain_a)*tgt;
+
+  wetL *= auto_gain;
+  wetR *= auto_gain;
+) : (
+  auto_gain = 1.0;
+);
+
+// Output
+wetL *= out_lin;
+wetR *= out_lin;
+
+// Mix
+spl0 = dryL*dry + wetL*wet;
+spl1 = dryR*dry + wetR*wet;
+
+@gfx 60
+// ---------- tiny UI helpers ----------
+// gfx_measurestr requires (str, w, h)
+tw = 0; th = 0;
+
+function clamp(v, lo, hi) ( v < lo ? lo : (v > hi ? hi : v); );
+
+function hit(x,y,w,h) ( mouse_x >= x && mouse_x < x+w && mouse_y >= y && mouse_y < y+h; );
+
+function set_s(idx, v)(
+  // use slider_automate to keep automation consistent
+  idx == 1 ? (drive_db = v; slider_automate(1, drive_db););
+  idx == 2 ? (punish = v;  slider_automate(2, punish););
+  idx == 3 ? (style = v;   slider_automate(3, style););
+  idx == 4 ? (bias = v;    slider_automate(4, bias););
+  idx == 5 ? (tone_db = v; slider_automate(5, tone_db););
+  idx == 6 ? (locut = v;   slider_automate(6, locut););
+  idx == 7 ? (hp_slope = v;slider_automate(7, hp_slope););
+  idx == 8 ? (hicut = v;   slider_automate(8, hicut););
+  idx == 9 ? (lp_slope = v;slider_automate(9, lp_slope););
+  idx == 10 ? (auto = v;   slider_automate(10, auto););
+  idx == 11 ? (out_db = v; slider_automate(11, out_db););
+  idx == 12 ? (mix = v;    slider_automate(12, mix););
+);
+
+// map slider -> 0..1 for drawing
+function norm_drive() ( drive_db/60; );
+function norm_bias()  ( (bias+0.5)/1.0; );
+function norm_tone()  ( (tone_db+12)/24; );
+function norm_loc()   ( (locut-20)/280; );
+function norm_hic()   ( (hicut-4000)/16000; );
+function norm_out()   ( (out_db+50)/74; );
+function norm_mix()   ( mix/100; );
+
+function denorm_drive(n) ( n*60; );
+function denorm_bias(n)  ( n*1.0 - 0.5; );
+function denorm_tone(n)  ( n*24 - 12; );
+function denorm_loc(n)   ( n*280 + 20; );
+function denorm_hic(n)   ( n*16000 + 4000; );
+function denorm_out(n)   ( n*74 - 50; );
+function denorm_mix(n)   ( n*100; );
+
+// knob renderer (simple metal look)
+function draw_knob(cx, cy, r, n, active) local(a,px,py,knob_r,ang,x0,y0)(
+  // base
+  gfx_a = 1;
+  gfx_r = 0.16; gfx_g = 0.14; gfx_b = 0.13;
+  gfx_circle(cx, cy, r, 1);
+
+  // inner
+  gfx_r = 0.38; gfx_g = 0.36; gfx_b = 0.34;
+  gfx_circle(cx, cy, r*0.78, 1);
+
+  // highlight
+  gfx_r = 0.55; gfx_g = 0.55; gfx_b = 0.55; gfx_a = 0.14;
+  gfx_circle(cx-r*0.18, cy-r*0.18, r*0.55, 1);
+  gfx_a = 1;
+
+  // ticks (short)
+  i=0;
+  loop(11,
+    ang = (n*1.0); // just to use local
+    ang = (-2.35 + (i/10)*4.7);
+    x0 = cx + cos(ang)*(r*1.12);
+    y0 = cy + sin(ang)*(r*1.12);
+    x1 = cx + cos(ang)*(r*0.98);
+    y1 = cy + sin(ang)*(r*0.98);
+    gfx_r=0.75; gfx_g=0.72; gfx_b=0.68; gfx_a=0.35;
+    gfx_line(x0,y0,x1,y1,1);
+    i+=1;
+  );
+  gfx_a=1;
+
+  // pointer
+  ang = (-2.35 + clamp(n,0,1)*4.7);
+  px = cx + cos(ang)*(r*0.86);
+  py = cy + sin(ang)*(r*0.86);
+
+  gfx_r=0.95; gfx_g=0.92; gfx_b=0.86;
+  gfx_line(cx,cy,px,py,2);
+
+  // active ring
+  active ? (
+    gfx_r=1.0; gfx_g=0.55; gfx_b=0.1; gfx_a=0.35;
+    gfx_circle(cx,cy,r*1.22,0);
+    gfx_a=1;
+  );
+);
+
+// button renderer
+function draw_btn(x,y,w,h,on, txt)(
+  // frame
+  gfx_r=0.12; gfx_g=0.10; gfx_b=0.09; gfx_a=1;
+  gfx_rect(x,y,w,h,1);
+  gfx_r=0.42; gfx_g=0.38; gfx_b=0.34; gfx_a=0.9;
+  gfx_rect(x+2,y+2,w-4,h-4,1);
+
+  on ? (
+    gfx_r=1.0; gfx_g=0.55; gfx_b=0.1; gfx_a=0.30;
+    gfx_rect(x+2,y+2,w-4,h-4,1);
+    gfx_a=1;
+  );
+
+  gfx_setfont(3);
+  gfx_r=0.95; gfx_g=0.92; gfx_b=0.86; gfx_a=1;
+  gfx_x=x + w*0.5 - gfx_measurestr(txt, tw, th)*0.5;
+  gfx_y=y + h*0.5 - 7;
+  gfx_drawstr(txt);
+);
+
+// tiny label
+function draw_lbl(x,y,txt)(
+  gfx_setfont(2);
+  gfx_r=0.86; gfx_g=0.82; gfx_b=0.76; gfx_a=0.9;
+  gfx_x=x; gfx_y=y;
+  gfx_drawstr(txt);
+);
+
+// selector box (click to cycle)
+function draw_sel(x,y,w,h,txt)(
+  gfx_r=0.10; gfx_g=0.09; gfx_b=0.08; gfx_a=1;
+  gfx_rect(x,y,w,h,1);
+  gfx_r=0.30; gfx_g=0.27; gfx_b=0.24; gfx_a=1;
+  gfx_rect(x+2,y+2,w-4,h-4,1);
+  gfx_r=0.95; gfx_g=0.92; gfx_b=0.86; gfx_a=1;
+  gfx_setfont(2);
+  gfx_x=x+10; gfx_y=y + h*0.5 - 7;
+  gfx_drawstr(txt);
+  // caret
+  gfx_x=x+w-18; gfx_y=y + h*0.5 - 6;
+  gfx_drawstr("v");
+);
+
+// LED
+function draw_led(x,y,on)(
+  gfx_r=0.05; gfx_g=0.04; gfx_b=0.03; gfx_a=1;
+  gfx_circle(x,y,7,1);
+  on ? (
+    gfx_r=1.0; gfx_g=0.55; gfx_b=0.1; gfx_a=0.9;
+    gfx_circle(x,y,5,1);
+    gfx_r=1.0; gfx_g=0.75; gfx_b=0.25; gfx_a=0.35;
+    gfx_circle(x-2,y-2,3,1);
+    gfx_a=1;
+  );
+);
+
+// ---------- background ----------
+gfx_r=0.12; gfx_g=0.10; gfx_b=0.09; gfx_a=1;
+gfx_rect(0,0,ui_w,ui_h,1);
+
+// inner plate
+gfx_r=0.18; gfx_g=0.16; gfx_b=0.14; gfx_a=1;
+gfx_rect(18,18,ui_w-36,ui_h-36,1);
+
+// subtle noise/brush lines
+i=0;
+loop(110,
+  gfx_r=0.20; gfx_g=0.18; gfx_b=0.16; gfx_a=0.04;
+  x = 22 + (i*7)% (ui_w-44);
+  y = 22 + (i*13)% (ui_h-44);
+  gfx_line(x,y,x+80,y+2,1);
+  i+=1;
+);
+gfx_a=1;
+
+// screws
+function screw(x,y)(
+  gfx_r=0.07; gfx_g=0.06; gfx_b=0.05; gfx_a=1;
+  gfx_circle(x,y,14,1);
+  gfx_r=0.25; gfx_g=0.22; gfx_b=0.20; gfx_a=1;
+  gfx_circle(x,y,11,1);
+  gfx_r=0.05; gfx_g=0.04; gfx_b=0.03; gfx_a=1;
+  gfx_line(x-6,y,x+6,y,2);
+  gfx_line(x,y-6,x,y+6,2);
+);
+screw(30,30); screw(ui_w-30,30); screw(30,ui_h-30); screw(ui_w-30,ui_h-30);
+
+// ---------- layout ----------
+pad = 38;
+top = 42;
+
+// style buttons row
+bx = 190; by = 54; bw = 120; bh = 44; gap = 18;
+draw_btn(bx + 0*(bw+gap), by, bw, bh, style==0, "TAPE");
+draw_btn(bx + 1*(bw+gap), by, bw, bh, style==1, "TUBE");
+draw_btn(bx + 2*(bw+gap), by, bw, bh, style==2, "DIODE");
+draw_btn(bx + 3*(bw+gap), by, bw, bh, style==3, "TRANS");
+draw_btn(bx + 4*(bw+gap), by, bw, bh, style==4, "RECT");
+
+// knobs positions
+kr = 56;
+
+k1x=140; k1y=190; // Drive
+k2x=420; k2y=190; // Bias
+k3x=610; k3y=190; // Tone
+k4x=840; k4y=190; // Output
+
+k5x=160; k5y=360; // LoCut
+k6x=360; k6y=360; // HiCut
+k7x=620; k7y=360; // Mix
+
+// Draw knobs
+draw_knob(k1x,k1y,kr,norm_drive(), ui_active==1);
+draw_knob(k2x,k2y,kr,norm_bias(),  ui_active==4);
+draw_knob(k3x,k3y,kr,norm_tone(),  ui_active==5);
+draw_knob(k4x,k4y,kr,norm_out(),   ui_active==11);
+
+draw_knob(k5x,k5y,kr,norm_loc(),   ui_active==6);
+draw_knob(k6x,k6y,kr,norm_hic(),   ui_active==8);
+draw_knob(k7x,k7y,kr,norm_mix(),   ui_active==12);
+
+// labels
+draw_lbl(k1x-26,k1y+kr+18,"DRIVE");
+draw_lbl(k2x-20,k2y+kr+18,"BIAS");
+draw_lbl(k3x-22,k3y+kr+18,"TONE");
+draw_lbl(k4x-34,k4y+kr+18,"OUTPUT");
+
+draw_lbl(k5x-30,k5y+kr+18,"LOCUT");
+draw_lbl(k6x-30,k6y+kr+18,"HICUT");
+draw_lbl(k7x-18,k7y+kr+18,"MIX");
+
+// toggles / LEDs area
+tx = 105; ty = 95;
+draw_lbl(74, 120, "PUNISH");
+draw_led(142, 148, punish>0.5);
+draw_btn(84, 160, 110, 40, punish>0.5, punish>0.5 ? "ON" : "OFF");
+
+draw_lbl(760, 420, "EXTRA");
+draw_lbl(760, 450, "AUTO");
+draw_led(805, 452, auto>0.5);
+draw_btn(835, 436, 110, 40, auto>0.5, auto>0.5 ? "ON" : "OFF");
+
+draw_lbl(760, 500, "OS 2x");
+draw_led(805, 502, 1);
+
+// slope selectors
+hpdb = (hp_slope+1)*6;
+lpdb = (lp_slope+1)*6;
+sprintf(#hps, "%d dB/oct", hpdb);
+sprintf(#lps, "%d dB/oct", lpdb);
+
+draw_lbl(72, 470, "HP SLOPE");
+draw_sel(68, 494, 190, 42, #hps);
+
+draw_lbl(290, 470, "LP SLOPE");
+draw_sel(286, 494, 190, 42, #lps);
+
+// small numeric readouts (subtle)
+gfx_setfont(3);
+gfx_r=0.95; gfx_g=0.92; gfx_b=0.86; gfx_a=0.55;
+sprintf(#rd1,"%.1f dB", drive_db);
+gfx_x=k1x-40; gfx_y=k1y-86; gfx_drawstr(#rd1);
+
+sprintf(#rd2,"%.3f", bias);
+gfx_x=k2x-30; gfx_y=k2y-86; gfx_drawstr(#rd2);
+
+sprintf(#rd3,"%.1f dB", tone_db);
+gfx_x=k3x-38; gfx_y=k3y-86; gfx_drawstr(#rd3);
+
+sprintf(#rd4,"%.1f dB", out_db);
+gfx_x=k4x-36; gfx_y=k4y-86; gfx_drawstr(#rd4);
+
+sprintf(#rd5,"%d Hz", locut);
+gfx_x=k5x-30; gfx_y=k5y-86; gfx_drawstr(#rd5);
+
+sprintf(#rd6,"%d Hz", hicut);
+gfx_x=k6x-34; gfx_y=k6y-86; gfx_drawstr(#rd6);
+
+sprintf(#rd7,"%.1f %%", mix);
+gfx_x=k7x-30; gfx_y=k7y-86; gfx_drawstr(#rd7);
+
+gfx_a=1;
+
+// ---------- mouse / interaction ----------
+mcap = mouse_cap & 1;
+mclick = (mcap && !ui_last_cap);
+mrel   = (!mcap && ui_last_cap);
+
+// helper: start knob drag
+function begin_drag(id, startv)(
+  ui_active = id;
+  ui_drag_y = mouse_y;
+  ui_drag_val = startv;
+);
+
+// style buttons clicks
+mclick ? (
+  hit(bx + 0*(bw+gap), by, bw, bh) ? set_s(3,0);
+  hit(bx + 1*(bw+gap), by, bw, bh) ? set_s(3,1);
+  hit(bx + 2*(bw+gap), by, bw, bh) ? set_s(3,2);
+  hit(bx + 3*(bw+gap), by, bw, bh) ? set_s(3,3);
+  hit(bx + 4*(bw+gap), by, bw, bh) ? set_s(3,4);
+
+  // punish toggle
+  hit(84,160,110,40) ? set_s(2, punish>0.5 ? 0 : 1);
+
+  // auto toggle
+  hit(835,436,110,40) ? set_s(10, auto>0.5 ? 0 : 1);
+
+  // slope selectors (cycle)
+  hit(68,494,190,42) ? (
+    nv = hp_slope + 1;
+    nv > 15 ? nv = 0;
+    set_s(7, nv);
+  );
+  hit(286,494,190,42) ? (
+    nv = lp_slope + 1;
+    nv > 15 ? nv = 0;
+    set_s(9, nv);
+  );
+
+  // knob hitboxes (rect around knob)
+  hit(k1x-kr,k1y-kr,kr*2,kr*2) ? begin_drag(1, norm_drive());
+  hit(k2x-kr,k2y-kr,kr*2,kr*2) ? begin_drag(4, norm_bias());
+  hit(k3x-kr,k3y-kr,kr*2,kr*2) ? begin_drag(5, norm_tone());
+  hit(k4x-kr,k4y-kr,kr*2,kr*2) ? begin_drag(11, norm_out());
+
+  hit(k5x-kr,k5y-kr,kr*2,kr*2) ? begin_drag(6, norm_loc());
+  hit(k6x-kr,k6y-kr,kr*2,kr*2) ? begin_drag(8, norm_hic());
+  hit(k7x-kr,k7y-kr,kr*2,kr*2) ? begin_drag(12, norm_mix());
+);
+
+// dragging
+(mcap && ui_active) ? (
+  dy = (ui_drag_y - mouse_y); // up = increase
+  sens = 0.004; // base sensitivity
+  // fine adjust with ctrl, faster with shift
+  (mouse_cap&4) ? sens *= 0.25; // ctrl
+  (mouse_cap&8) ? sens *= 3.0;  // shift
+
+  nn = clamp(ui_drag_val + dy*sens, 0, 1);
+
+  ui_active == 1 ? set_s(1, denorm_drive(nn));
+  ui_active == 4 ? set_s(4, denorm_bias(nn));
+  ui_active == 5 ? set_s(5, denorm_tone(nn));
+  ui_active == 11 ? set_s(11, denorm_out(nn));
+  ui_active == 6 ? set_s(6, denorm_loc(nn));
+  ui_active == 8 ? set_s(8, denorm_hic(nn));
+  ui_active == 12 ? set_s(12, denorm_mix(nn));
+);
+
+// release
+mrel ? ( ui_active = 0; );
+
+ui_last_cap = mcap;

@@ -1,0 +1,461 @@
+desc: RM_Spacer [Sidechain 3/4]
+author: ChatGPT
+tags: dynamics spectral sidechain ducking
+options:no_meter
+// 4-in (main 1/2 + sidechain 3/4), 2-out (1/2)
+//
+// Sliders exist only as parameters (automation/recall). UI is custom-drawn in @gfx.
+// Uses fft_permute()/fft_ipermute() to process bins in-order.
+// Safety: clamps any accidental boost (gain > 1) to prevent clipping.
+
+in_pin:  Input L
+in_pin:  Input R
+in_pin:  Sidechain L
+in_pin:  Sidechain R
+out_pin: Output L
+out_pin: Output R
+
+slider1:amount=50<0,100,1>
+slider2:attack=10<0.1,200,0.1>
+slider3:release=80<1,2000,1>
+slider4:smoothing=40<0,100,1>
+
+@init
+  fftN = 2048;
+  fftN2 = fftN/2;
+  hop = fftN/4;
+  ifft_scale = 1/fftN;
+
+  // Hann analysis+synthesis (same window) with hop=N/4 has constant sum(win^2)=1.5
+  // We'll use sqrt-Hann on both sides => product Hann, constant sum=2.0; scale = 0.5
+  wola_scale = 0.5;
+
+  // Slight output trim to avoid borderline overs (perfect recon isn't always exact in practice)
+  out_trim = 0.98;
+
+  pdc_delay = fftN;
+
+  eps = 0.000000000001; // 1e-12 (avoid scientific notation)
+  filled = 0;
+
+  // memory layout
+  bufL  = 0;                 // 2*fftN
+  bufR  = bufL  + 2*fftN;
+  bufSC = bufR  + 2*fftN;
+
+  confA   = bufSC + 2*fftN;  // fftN
+  scMagA  = confA + fftN;
+  envA    = scMagA + fftN;
+  scDispA = envA + fftN;
+  grDispA = scDispA + fftN;
+  winA    = grDispA + fftN;
+  binXA   = winA + fftN;
+
+  mem_top = binXA + fftN;
+
+  ringPow = 14;
+  ringSize = 1<<ringPow;     // 16384
+  ringMask = ringSize-1;
+
+  inL  = mem_top;
+  inR  = inL  + ringSize;
+  inSC = inR  + ringSize;
+
+  outL = inSC + ringSize;
+  outR = outL + ringSize;
+
+  in_w = 0;
+  out_r = 0;
+  out_w = fftN;
+  hop_ctr = 0;
+
+  // sqrt-Hann
+  i=0;
+  loop(fftN,
+    t = 0.5 - 0.5*cos(2*$pi*i/fftN);
+    winA[i] = sqrt(max(t,0));
+    envA[i] = 1.0;
+    scDispA[i] = 0.0;
+    grDispA[i] = 0.0;
+    i+=1;
+  );
+
+  // bin x mapping (20..20000 Hz)
+  log_minf = log(20);
+  log_maxf = log(20000);
+  log_span = log_maxf - log_minf;
+
+  i=0;
+  loop(fftN2+1,
+    f = (i*srate)/fftN;
+    f < 20 ? f = 20;
+    f > 20000 ? f = 20000;
+    binXA[i] = (log(f) - log_minf) / log_span;
+    i+=1;
+  );
+
+  // clear rings
+  i=0;
+  loop(ringSize,
+    inL[i]=0; inR[i]=0; inSC[i]=0;
+    outL[i]=0; outR[i]=0;
+    i+=1;
+  );
+
+  // UI
+  gfx_w = 900; gfx_h = 520;
+  last_mouse_cap = 0;
+  drag_id = -1;
+  drag_y0 = 0;
+  drag_v0 = 0;
+
+@slider
+  amt = slider1/100;
+
+  att_ms = max(slider2, 0.1);
+  rel_ms = max(slider3, 1);
+
+  att_coef = exp(-hop / (att_ms*0.001*srate));
+  rel_coef = exp(-hop / (rel_ms*0.001*srate));
+
+  freq_sm = (slider4/100) * 0.9;
+
+  min_gain = 0.0158489319; // 10^(-36/20)
+
+@sample
+  inL[in_w]  = spl0;
+  inR[in_w]  = spl1;
+  inSC[in_w] = (spl2 + spl3) * 0.5;
+  in_w = (in_w + 1) & ringMask;
+
+  // delayed output
+  spl0 = outL[out_r];
+  spl1 = outR[out_r];
+
+  outL[out_r] = 0;
+  outR[out_r] = 0;
+  out_r = (out_r + 1) & ringMask;
+
+  // safety against NaN/INF
+  (spl0 != spl0) ? spl0 = 0;
+  (spl1 != spl1) ? spl1 = 0;
+  (spl0 > 64 || spl0 < -64) ? spl0 = 0;
+  (spl1 > 64 || spl1 < -64) ? spl1 = 0;
+
+  // warmup alignment
+  filled < fftN ? (
+    filled += 1;
+    out_w = (out_w + 1) & ringMask;
+  );
+
+  // hop schedule
+  hop_ctr += 1;
+  hop_ctr >= hop ? (
+    hop_ctr -= hop;
+
+    filled >= fftN ? (
+      start = (in_w - fftN) & ringMask;
+
+      // window into complex buffers
+      i=0;
+      loop(fftN,
+        idx = (start + i) & ringMask;
+        w = winA[i];
+
+        bufL[2*i]   = inL[idx] * w;  bufL[2*i+1]   = 0;
+        bufR[2*i]   = inR[idx] * w;  bufR[2*i+1]   = 0;
+        bufSC[2*i]  = inSC[idx]* w;  bufSC[2*i+1]  = 0;
+
+        i+=1;
+      );
+
+      fft(bufL,  fftN);
+      fft(bufR,  fftN);
+      fft(bufSC, fftN);
+
+      fft_permute(bufL,  fftN);
+      fft_permute(bufR,  fftN);
+      fft_permute(bufSC, fftN);
+
+      max_sc = eps;
+
+      // conflict analysis
+      i=0;
+      loop(fftN2+1,
+        mre = 0.5*(bufL[2*i] + bufR[2*i]);
+        mim = 0.5*(bufL[2*i+1] + bufR[2*i+1]);
+        mm = sqrt(mre*mre + mim*mim);
+
+        sre = bufSC[2*i];
+        sim = bufSC[2*i+1];
+        sm = sqrt(sre*sre + sim*sim);
+
+        scMagA[i] = sm;
+        sm > max_sc ? max_sc = sm;
+
+        confA[i] = sm / (sm + mm + eps);
+        i+=1;
+      );
+
+      // frequency smoothing on confA (can overshoot -> clamp later)
+      a = freq_sm;
+      a > 0 ? (
+        i=1;
+        loop(fftN2,
+          confA[i] += a*(confA[i-1] - confA[i]);
+          i+=1;
+        );
+        i=fftN2-1;
+        loop(fftN2,
+          confA[i] += a*(confA[i+1] - confA[i]);
+          i-=1;
+        );
+      );
+
+      // clamp confA to [0,1] to prevent accidental boosts
+      i=0;
+      loop(fftN2+1,
+        confA[i] < 0 ? confA[i] = 0;
+        confA[i] > 1 ? confA[i] = 1;
+        i+=1;
+      );
+
+      // per-bin gain envelope + apply (gain is clamped <= 1)
+      i=0;
+      loop(fftN2+1,
+        target = 1 - amt*confA[i];
+        target > 1 ? target = 1;
+        target < min_gain ? target = min_gain;
+
+        g = envA[i];
+        target < g ? coef = att_coef : coef = rel_coef;
+        g = coef*g + (1-coef)*target;
+
+        g > 1 ? g = 1;
+        g < min_gain ? g = min_gain;
+
+        envA[i] = g;
+
+        bufL[2*i]   *= g; bufL[2*i+1]   *= g;
+        bufR[2*i]   *= g; bufR[2*i+1]   *= g;
+
+        (i > 0 && i < fftN2) ? (
+          m = fftN - i;
+          bufL[2*m] *= g; bufL[2*m+1] *= g;
+          bufR[2*m] *= g; bufR[2*m+1] *= g;
+        );
+
+        sc_n = scMagA[i] / max_sc;
+        gr_n = 1 - g;
+
+        scDispA[i] = scDispA[i]*0.85 + sc_n*0.15;
+        grDispA[i] = grDispA[i]*0.85 + gr_n*0.15;
+
+        i+=1;
+      );
+
+      fft_ipermute(bufL,  fftN);
+      fft_ipermute(bufR,  fftN);
+
+      ifft(bufL, fftN);
+      ifft(bufR, fftN);
+
+      // overlap-add
+      i=0;
+      loop(fftN,
+        w = winA[i];
+
+        yL = bufL[2*i] * ifft_scale * w * wola_scale * out_trim;
+        yR = bufR[2*i] * ifft_scale * w * wola_scale * out_trim;
+
+        pos = (out_w + i) & ringMask;
+        outL[pos] += yL;
+        outR[pos] += yR;
+
+        i+=1;
+      );
+
+      out_w = (out_w + hop) & ringMask;
+    );
+  );
+
+@gfx
+  function clamp01(x) ( x<0?0 : x>1?1 : x; );
+  function norm_lin(v, vmin, vmax) ( (v - vmin) / (vmax - vmin); );
+  function denorm_lin(n, vmin, vmax) ( vmin + n*(vmax - vmin); );
+  function norm_log(v, vmin, vmax) ( log(v/vmin) / log(vmax/vmin); );
+  function denorm_log(n, vmin, vmax) ( vmin * exp(n * log(vmax/vmin)); );
+
+  gfx_a = 1;
+  gfx_r=gfx_g=gfx_b=0;
+  gfx_rect(0,0,gfx_w,gfx_h,1);
+
+  pad = 18;
+  disp_x = pad;
+  disp_y = pad;
+  disp_w = gfx_w - pad*2;
+  disp_h = gfx_h - 160;
+
+  gfx_r=gfx_g=gfx_b=0.08;
+  gfx_rect(disp_x, disp_y, disp_w, disp_h, 1);
+
+  gfx_r=gfx_g=gfx_b=0.15;
+  i=1;
+  loop(9,
+    x = disp_x + disp_w*i/10;
+    gfx_line(x, disp_y, x, disp_y+disp_h, 1);
+    i+=1;
+  );
+  i=1;
+  loop(5,
+    y = disp_y + disp_h*i/6;
+    gfx_line(disp_x, y, disp_x+disp_w, y, 1);
+    i+=1;
+  );
+
+  mid_y = disp_y + disp_h*0.5;
+  gfx_r=gfx_g=gfx_b=0.35;
+  gfx_line(disp_x, mid_y, disp_x+disp_w, mid_y, 1);
+
+  gfx_setfont(1, "Arial", 18);
+  gfx_r=gfx_g=gfx_b=0.85;
+  gfx_x = disp_x+10; gfx_y = disp_y+8;
+  gfx_drawstr("RM_Spacer  |  Sidechain = Ch 3/4");
+
+  amp = disp_h*0.5 - 18;
+  step = max(1, floor(fftN2/650));
+
+  gfx_r=0.10; gfx_g=0.60; gfx_b=1.00;
+  first=1;
+  i=0;
+  loop( (fftN2/step)+1,
+    b = i*step; b > fftN2 ? b = fftN2;
+    x = disp_x + binXA[b]*disp_w;
+    y = mid_y - scDispA[b]*amp;
+    first ? ( gfx_x=x; gfx_y=y; first=0; ) : gfx_lineto(x,y);
+    i+=1;
+  );
+
+  gfx_r=gfx_g=gfx_b=0.95;
+  first=1;
+  i=0;
+  loop( (fftN2/step)+1,
+    b = i*step; b > fftN2 ? b = fftN2;
+    x = disp_x + binXA[b]*disp_w;
+    y = mid_y + grDispA[b]*amp;
+    first ? ( gfx_x=x; gfx_y=y; first=0; ) : gfx_lineto(x,y);
+    i+=1;
+  );
+
+  // knobs
+  knob_y = gfx_h - 72;
+  r = 38;
+  a0 = -0.75*$pi;
+  a1 =  0.75*$pi;
+
+  k1x = gfx_w*0.20;
+  k2x = gfx_w*0.40;
+  k3x = gfx_w*0.60;
+  k4x = gfx_w*0.80;
+
+  v1 = slider1; v2 = slider2; v3 = slider3; v4 = slider4;
+
+  n1 = clamp01(norm_lin(v1, 0,100));
+  n2 = clamp01(norm_log(v2, 0.1,200));
+  n3 = clamp01(norm_log(v3, 1,2000));
+  n4 = clamp01(norm_lin(v4, 0,100));
+
+  mx = mouse_x; my = mouse_y; mc = mouse_cap;
+  l_down = (mc&1);
+  l_was = (last_mouse_cap&1);
+  just_down = l_down && !l_was;
+  just_up = !l_down && l_was;
+
+  function hit(cx,cy,rr) (
+    dx = mx - cx; dy = my - cy;
+    (dx*dx + dy*dy) <= rr*rr;
+  );
+
+  just_down ? (
+    drag_id = -1;
+    hit(k1x,knob_y,r) ? drag_id=1;
+    hit(k2x,knob_y,r) ? drag_id=2;
+    hit(k3x,knob_y,r) ? drag_id=3;
+    hit(k4x,knob_y,r) ? drag_id=4;
+
+    drag_id > 0 ? (
+      drag_y0 = my;
+      drag_id==1 ? drag_v0=v1;
+      drag_id==2 ? drag_v0=v2;
+      drag_id==3 ? drag_v0=v3;
+      drag_id==4 ? drag_v0=v4;
+    );
+  );
+
+  l_down && drag_id>0 ? (
+    dy = (drag_y0 - my);
+    sens = 0.004;
+
+    drag_id==1 ? (
+      n = clamp01(norm_lin(drag_v0,0,100) + dy*0.01);
+      slider1 = denorm_lin(n,0,100);
+    );
+    drag_id==2 ? (
+      n = clamp01(norm_log(drag_v0,0.1,200) + dy*sens);
+      slider2 = denorm_log(n,0.1,200);
+    );
+    drag_id==3 ? (
+      n = clamp01(norm_log(drag_v0,1,2000) + dy*sens);
+      slider3 = denorm_log(n,1,2000);
+    );
+    drag_id==4 ? (
+      n = clamp01(norm_lin(drag_v0,0,100) + dy*0.01);
+      slider4 = denorm_lin(n,0,100);
+    );
+  );
+
+  just_up ? drag_id=-1;
+
+  function draw_knob(cx,cy,rr,norm,label) (
+    gfx_r=gfx_g=gfx_b=0.10; gfx_circle(cx,cy,rr,1);
+    gfx_r=gfx_g=gfx_b=0.30; gfx_circle(cx,cy,rr,0);
+
+    seg=48;
+    gfx_r=gfx_g=gfx_b=0.22;
+    j=0;
+    loop(seg,
+      t0 = a0 + (a1-a0)*(j/seg);
+      t1 = a0 + (a1-a0)*((j+1)/seg);
+      x0 = cx + cos(t0)*rr*0.92; y0 = cy + sin(t0)*rr*0.92;
+      x1 = cx + cos(t1)*rr*0.92; y1 = cy + sin(t1)*rr*0.92;
+      gfx_line(x0,y0,x1,y1,1);
+      j+=1;
+    );
+
+    segv = max(1, floor(seg*norm));
+    gfx_r=0.10; gfx_g=0.60; gfx_b=1.00;
+    j=0;
+    loop(segv,
+      t0 = a0 + (a1-a0)*(j/seg);
+      t1 = a0 + (a1-a0)*((j+1)/seg);
+      x0 = cx + cos(t0)*rr*0.92; y0 = cy + sin(t0)*rr*0.92;
+      x1 = cx + cos(t1)*rr*0.92; y1 = cy + sin(t1)*rr*0.92;
+      gfx_line(x0,y0,x1,y1,2);
+      j+=1;
+    );
+
+    gfx_r=gfx_g=gfx_b=0.06; gfx_circle(cx,cy,rr*0.62,1);
+    gfx_r=gfx_g=gfx_b=0.18; gfx_circle(cx,cy,rr*0.62,0);
+
+    gfx_setfont(1, "Arial", 13);
+    gfx_r=gfx_g=gfx_b=0.90;
+    gfx_x = cx - 40; gfx_y = cy + rr + 8;
+    gfx_drawstr(label);
+  );
+
+  draw_knob(k1x,knob_y,r,n1,"AMOUNT");
+  draw_knob(k2x,knob_y,r,n2,"ATTACK");
+  draw_knob(k3x,knob_y,r,n3,"RELEASE");
+  draw_knob(k4x,knob_y,r,n4,"SMOOTH");
+
+  last_mouse_cap = mc;
