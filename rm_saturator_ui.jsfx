@@ -17,21 +17,21 @@ desc:rm_saturator (2x OS + Auto Level v3 + UI)
   - Slopes are implemented by cascading identical 1st-order sections.
 */
 
-slider1:drive_db=18<0,60,0.1>Drive (dB)
-slider2:punish=0<0,1,1{Off,On}>Punish (+20 dB)
-slider3:style=0<0,4,1{Tape,Tube,Diode,Trans,Rect}>Style
-slider4:bias=0<-0.50,0.50,0.001>Bias
-slider5:tone_db=0<-12,12,0.1>Tone (dB)
+slider1:drive_db=18<0,60,0.1>-Drive (dB)
+slider2:punish=0<0,1,1{Off,On}>-Punish (+20 dB)
+slider3:style=0<0,4,1{Tape,Tube,Diode,Trans,Rect}>-Style
+slider4:bias=0<-0.50,0.50,0.001>-Bias
+slider5:tone_db=0<-12,12,0.1>-Tone (dB)
 
-slider6:locut=20<20,300,1>LoCut (Hz)
-slider7:hp_slope=0<0,15,1{6,12,18,24,30,36,42,48,54,60,66,72,78,84,90,96}>HP Slope (dB/oct)
+slider6:locut=20<20,300,1>-LoCut (Hz)
+slider7:hp_slope=0<0,15,1{6,12,18,24,30,36,42,48,54,60,66,72,78,84,90,96}>-HP Slope (dB/oct)
 
-slider8:hicut=20000<4000,20000,10>HiCut (Hz)
-slider9:lp_slope=0<0,15,1{6,12,18,24,30,36,42,48,54,60,66,72,78,84,90,96}>LP Slope (dB/oct)
+slider8:hicut=20000<4000,20000,10>-HiCut (Hz)
+slider9:lp_slope=0<0,15,1{6,12,18,24,30,36,42,48,54,60,66,72,78,84,90,96}>-LP Slope (dB/oct)
 
-slider10:auto=1<0,1,1{Off,On}>Auto level
-slider11:out_db=0<-50,24,0.1>Output (dB)
-slider12:mix=100<0,100,0.1>Mix (%)
+slider10:auto=1<0,1,1{Off,On}>-Auto level
+slider11:out_db=0<-50,24,0.1>-Output (dB)
+slider12:mix=100<0,100,0.1>-Mix (%)
 
 @init
 pi = 3.141592653589793;
@@ -378,7 +378,7 @@ function set_s(idx, v)(
 function norm_drive() ( drive_db/60; );
 function norm_bias()  ( (bias+0.5)/1.0; );
 function norm_tone()  ( (tone_db+12)/24; );
-function norm_loc()   ( (locut-20)/280; );
+function norm_loc() ( 1 - (locut-20)/280; );
 function norm_hic()   ( (hicut-4000)/16000; );
 function norm_out()   ( (out_db+50)/74; );
 function norm_mix()   ( mix/100; );
@@ -386,7 +386,7 @@ function norm_mix()   ( mix/100; );
 function denorm_drive(n) ( n*60; );
 function denorm_bias(n)  ( n*1.0 - 0.5; );
 function denorm_tone(n)  ( n*24 - 12; );
-function denorm_loc(n)   ( n*280 + 20; );
+function denorm_loc(n) ( (1-n)*280 + 20; );
 function denorm_hic(n)   ( n*16000 + 4000; );
 function denorm_out(n)   ( n*74 - 50; );
 function denorm_mix(n)   ( n*100; );
@@ -532,6 +532,7 @@ top = 42;
 
 // style buttons row
 bx = 190; by = 54; bw = 120; bh = 44; gap = 18;
+draw_lbl(454, 28, "STYLE");
 draw_btn(bx + 0*(bw+gap), by, bw, bh, style==0, "TAPE");
 draw_btn(bx + 1*(bw+gap), by, bw, bh, style==1, "TUBE");
 draw_btn(bx + 2*(bw+gap), by, bw, bh, style==2, "DIODE");
@@ -571,19 +572,17 @@ draw_lbl(k6x-30,k6y+kr+18,"HICUT");
 draw_lbl(k7x-18,k7y+kr+18,"MIX");
 
 // toggles / LEDs area
-tx = 105; ty = 95;
-draw_lbl(74, 120, "PUNISH");
-draw_led(142, 148, punish>0.5);
-draw_btn(84, 160, 110, 40, punish>0.5, punish>0.5 ? "ON" : "OFF");
 
-draw_lbl(760, 420, "EXTRA");
-draw_lbl(760, 450, "AUTO");
-draw_led(805, 452, auto>0.5);
-draw_btn(835, 436, 110, 40, auto>0.5, auto>0.5 ? "ON" : "OFF");
+draw_lbl(740, 420, "EXTRA");
+// PUNISH + AUTO buttons (labeled)
+draw_btn(740, 442, 160, 44, punish>0.5, "PUNISH");
+draw_led(915, 464, punish>0.5);
 
-draw_lbl(760, 500, "OS 2x");
-draw_led(805, 502, 1);
+draw_btn(740, 494, 160, 44, auto>0.5, "AUTO");
+draw_led(915, 516, auto>0.5);
 
+draw_lbl(920, 540, "OS 2x");
+draw_led(960, 542, 1);
 // slope selectors
 hpdb = (hp_slope+1)*6;
 lpdb = (lp_slope+1)*6;
@@ -641,14 +640,10 @@ mclick ? (
   hit(bx + 2*(bw+gap), by, bw, bh) ? set_s(3,2);
   hit(bx + 3*(bw+gap), by, bw, bh) ? set_s(3,3);
   hit(bx + 4*(bw+gap), by, bw, bh) ? set_s(3,4);
-
-  // punish toggle
-  hit(84,160,110,40) ? set_s(2, punish>0.5 ? 0 : 1);
-
-  // auto toggle
-  hit(835,436,110,40) ? set_s(10, auto>0.5 ? 0 : 1);
-
-  // slope selectors (cycle)
+// auto toggle
+  hit(740,442,160,44) ? set_s(2, punish>0.5 ? 0 : 1);
+  hit(740,494,160,44) ? set_s(10, auto>0.5 ? 0 : 1);
+// slope selectors (cycle)
   hit(68,494,190,42) ? (
     nv = hp_slope + 1;
     nv > 15 ? nv = 0;
